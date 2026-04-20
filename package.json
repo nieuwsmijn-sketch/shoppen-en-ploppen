@@ -1,0 +1,1 @@
+{\n  "name": "enschede-scraper",\n  "version": "1.0.0",\n  "type": "module",\n  "scripts": {\n    "start": "node scraper.js"\n  },\n  "dependencies": {\n    "mysql2": "^3.6.0",\n    "axios": "^1.6.0",\n    "cheerio": "^1.0.0"\n  }\n}
