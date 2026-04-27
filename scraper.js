@@ -1,3 +1,460 @@
-import mysql from 'mysql2/promise';\nimport axios from 'axios';\nimport * as cheerio from 'cheerio';\n\nconst pool = mysql.createPool({\n  host: process.env.MYSQL_HOST,\n  user: process.env.MYSQL_USER,\n  password: process.env.MYSQL_PASSWORD,\n  database: process.env.MYSQL_DATABASE,\n  port: parseInt(process.env.MYSQL_PORT),\n  waitForConnections: true,\n  connectionLimit: 10,\n  queueLimit: 0,\n});\n\nasync function initDatabase() {\n  const conn = await pool.getConnection();\n  try {\n    await conn.query(`\n      CREATE TABLE IF NOT EXISTS shops (\n        id INT AUTO_INCREMENT PRIMARY KEY,\n        naam VARCHAR(255) NOT NULL,\n        adres VARCHAR(255),\n        opening_hours TEXT,\n        website VARCHAR(255),\n        categorie VARCHAR(100),\n        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\n      )\n    `);\n    \n    await conn.query(`\n      CREATE TABLE IF NOT EXISTS products (\n        id INT AUTO_INCREMENT PRIMARY KEY,\n        shop_id INT NOT NULL,\n        naam VARCHAR(255) NOT NULL,\n        beschrijving TEXT,\n        prijs DECIMAL(10, 2),\n        image_url VARCHAR(500),\n        buy_url VARCHAR(500),\n        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE\n      )\n    `);\n\n    await conn.query(`\n      CREATE TABLE IF NOT EXISTS venues (\n        id INT AUTO_INCREMENT PRIMARY KEY,\n        naam VARCHAR(255) NOT NULL,\n        adres VARCHAR(255),\n        type VARCHAR(100),\n        opening_hours TEXT,\n        website VARCHAR(255),\n        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\n      )\n    `);\n\n    await conn.query(`\n      CREATE TABLE IF NOT EXISTS events (\n        id INT AUTO_INCREMENT PRIMARY KEY,\n        venue_id INT,\n        naam VARCHAR(255) NOT NULL,\n        beschrijving TEXT,\n        datum DATE,\n        prijs DECIMAL(10, 2),\n        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (venue_id) REFERENCES venues(id) ON DELETE CASCADE\n      )\n    `);\n\n    console.log('Database tables initialized');\n  } catch (error) {\n    console.error('Database initialization error:', error.message);\n  } finally {\n    conn.release();\n  }\n}\n\nasync function fetchWithRetry(url, maxRetries = 3) {\n  for (let i = 0; i < maxRetries; i++) {\n    try {\n      const response = await axios.get(url, {\n        timeout: 10000,\n        headers: {\n          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'\n        }\n      });\n      return response.data;\n    } catch (error) {\n      console.error(`Fetch error for ${url} (attempt ${i + 1}/${maxRetries}):`, error.message);\n      if (i === maxRetries - 1) return null;\n      await new Promise(resolve => setTimeout(resolve, 2000));\n    }\n  }\n}\n\nasync function scrapeGoudengidsShops() {\n  console.log('Scraping Goudengids for Enschede shops...');\n  const shops = [];\n  \n  try {\n    const searchUrl = 'https://www.goudengids.nl/zoeken?q=enschede&type=bedrijf';\n    const html = await fetchWithRetry(searchUrl);\n    \n    if (!html) {\n      console.error('Failed to fetch Goudengids shops');\n      return shops;\n    }\n\n    const $ = cheerio.load(html);\n    const shopElements = $('.search-result, .business-listing, [data-business]');\n    \n    console.log(`Found ${shopElements.length} potential shops`);\n\n    for (const element of shopElements) {\n      try {\n        const $shop = $(element);\n        \n        const naam = $shop.find('.business-name, h2, .title').first().text().trim();\n        const adres = $shop.find('.address, .location, [data-address]').first().text().trim();\n        const website = $shop.find('a[href*="http"]').attr('href');\n        const openingHours = $shop.find('.opening-hours, .hours, [data-hours]').text().trim();\n        \n        if (!naam || !adres || !openingHours) {\n          console.log(`Skipping ${naam || 'unknown'} - missing required fields`);\n          continue;\n        }\n\n        const isWebshop = /webshop|online|e-commerce|internet/i.test(naam + ' ' + adres);\n        if (isWebshop) {\n          console.log(`Skipping ${naam} - appears to be webshop`);\n          continue;\n        }\n\n        const shopUrl = $shop.find('a').attr('href');\n        const categorie = $shop.find('.category, .type, [data-category]').text().trim() || 'Overig';\n\n        console.log(`Found shop: ${naam} at ${adres}`);\n\n        const producten = await scrapeShopProducts(shopUrl, naam);\n\n        shops.push({\n          naam,\n          adres,\n          opening_hours: openingHours,\n          website: website || shopUrl,\n          categorie,\n          producten\n        });\n\n      } catch (error) {\n        console.error('Error processing shop element:', error.message);\n        continue;\n      }\n    }\n\n  } catch (error) {\n    console.error('Error scraping Goudengids shops:', error.message);\n  }\n\n  return shops;\n}\n\nasync function scrapeShopProducts(shopUrl, shopName) {\n  const producten = [];\n  \n  if (!shopUrl) {\n    console.log(`No URL for ${shopName}, skipping product scraping`);\n    return producten;\n  }\n\n  try {\n    console.log(`Scraping products for ${shopName}...`);\n    const html = await fetchWithRetry(shopUrl);\n    \n    if (!html) {\n      console.error(`Failed to fetch shop page for ${shopName}`);\n      return producten;\n    }\n\n    const $ = cheerio.load(html);\n    const productElements = $('.product, [data-product], .item-listing').slice(0, 20);\n\n    for (const element of productElements) {\n      try {\n        const $product = $(element);\n        \n        const naam = $product.find('.product-name, .title, h3').first().text().trim();\n        const beschrijving = $product.find('.description, .details, p').first().text().trim();\n        const prijsText = $product.find('.price, [data-price], .cost').first().text().trim();\n        const prijs = parseFloat(prijsText.replace(/[^
-\d.,]/g, '').replace(',', '.')) || null;\n        const image_url = $product.find('img').attr('src');\n        const buy_url = $product.find('a[href*="product"], a[href*="item"]').attr('href');\n\n        if (naam) {\n          producten.push({\n            naam,\n            beschrijving: beschrijving || null,\n            prijs,\n            image_url: image_url ? new URL(image_url, shopUrl).href : null,\n            buy_url: buy_url ? new URL(buy_url, shopUrl).href : null\n          });\n        }\n      } catch (error) {\n        console.error('Error processing product:', error.message);\n        continue;\n      }\n    }\n\n    console.log(`Found ${producten.length} products for ${shopName}`);\n\n  } catch (error) {\n    console.error(`Error scraping products for ${shopName}:`, error.message);\n  }\n\n  return producten;\n}\n\nasync function scrapeGoudengidsHoreca() {\n  console.log('Scraping Goudengids for Enschede horeca...');\n  const venues = [];\n  \n  try {\n    const categories = [\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=restaurant', type: 'restaurant' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=cafe', type: 'cafe' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=bar', type: 'bar' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=horeca', type: 'horeca' }\n    ];\n\n    for (const category of categories) {\n      console.log(`Scraping ${category.type}...`);\n      const html = await fetchWithRetry(category.url);\n      \n      if (html) {\n        const categoryVenues = await parseVenueResults(html, category.type);\n        venues.push(...categoryVenues);\n      }\n      \n      await new Promise(resolve => setTimeout(resolve, 1000));\n    }\n\n  } catch (error) {\n    console.error('Error scraping horeca:', error.message);\n  }\n\n  return venues;\n}\n\nasync function scrapeGoudengidsCultuur() {\n  console.log('Scraping Goudengids for Enschede cultuur...');\n  const venues = [];\n  \n  try {\n    const categories = [\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=museum', type: 'museum' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=theater', type: 'theater' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=galerie', type: 'galerie' },\n      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=cultuur', type: 'cultuur' }\n    ];\n\n    for (const category of categories) {\n      console.log(`Scraping ${category.type}...`);\n      const html = await fetchWithRetry(category.url);\n      \n      if (html) {\n        const categoryVenues = await parseVenueResults(html, category.type);\n        venues.push(...categoryVenues);\n      }\n      \n      await new Promise(resolve => setTimeout(resolve, 1000));\n    }\n\n  } catch (error) {\n    console.error('Error scraping cultuur:', error.message);\n  }\n\n  return venues;\n}\n\nasync function parseVenueResults(html, type) {\n  const venues = [];\n  const $ = cheerio.load(html);\n  const venueElements = $('.search-result, .business-listing, [data-business]');\n\n  console.log(`Found ${venueElements.length} potential ${type} venues`);\n\n  for (const element of venueElements) {\n    try {\n      const $venue = $(element);\n      \n      const naam = $venue.find('.business-name, h2, .title').first().text().trim();\n      const adres = $venue.find('.address, .location, [data-address]').first().text().trim();\n      const openingHours = $venue.find('.opening-hours, .hours, [data-hours]').text().trim();\n      const website = $venue.find('a[href*="http"]').attr('href');\n\n      if (naam && adres) {\n        console.log(`Found ${type}: ${naam} at ${adres}`);\n        \n        const events = await scrapeVenueEvents(website || '', naam);\n        \n        venues.push({\n          naam,\n          adres,\n          type,\n          opening_hours: openingHours || null,\n          website: website || null,\n          events\n        });\n      }\n    } catch (error) {\n      console.error('Error processing venue:', error.message);\n      continue;\n    }\n  }\n\n  return venues;\n}\n\nasync function scrapeVenueEvents(venueUrl, venueName) {\n  const events = [];\n  \n  if (!venueUrl || !venueUrl.startsWith('http')) {\n    return events;\n  }\n\n  try {\n    console.log(`Scraping events for ${venueName}...`);\n    const html = await fetchWithRetry(venueUrl);\n    \n    if (!html) {\n      return events;\n    }\n\n    const $ = cheerio.load(html);\n    const eventElements = $('.event, [data-event], .agenda-item, .event-listing').slice(0, 10);\n\n    for (const element of eventElements) {\n      try {\n        const $event = $(element);\n        \n        const naam = $event.find('.event-name, .title, h3, h4').first().text().trim();\n        const beschrijving = $event.find('.description, .details, p').first().text().trim();\n        const datumText = $event.find('.date, [data-date], .datum').first().text().trim();\n        const prijsText = $event.find('.price, [data-price], .cost').first().text().trim();\n        const prijs = parseFloat(prijsText.replace(/[^
-\d.,]/g, '').replace(',', '.')) || null;\n\n        if (naam) {\n          events.push({\n            naam,\n            beschrijving: beschrijving || null,\n            datum: datumText || null,\n            prijs\n          });\n        }\n      } catch (error) {\n        console.error('Error processing event:', error.message);\n        continue;\n      }\n    }\n\n    console.log(`Found ${events.length} events for ${venueName}`);\n\n  } catch (error) {\n    console.error(`Error scraping events for ${venueName}:`, error.message);\n  }\n\n  return events;\n}\n\nasync function saveShopsToDatabase(shops) {\n  const conn = await pool.getConnection();\n  try {\n    for (const shop of shops) {\n      const [result] = await conn.query(\n        'INSERT INTO shops (naam, adres, opening_hours, website, categorie) VALUES (?, ?, ?, ?, ?)',\n        [shop.naam, shop.adres, shop.opening_hours, shop.website, shop.categorie]\n      );\n      \n      const producten = (shop.producten || []).slice(0, 20);\n      for (const product of producten) {\n        await conn.query(\n          'INSERT INTO products (shop_id, naam, beschrijving, prijs, image_url, buy_url) VALUES (?, ?, ?, ?, ?, ?)',\n          [result.insertId, product.naam, product.beschrijving, product.prijs, product.image_url, product.buy_url]\n        );\n      }\n    }\n    console.log(`Saved ${shops.length} shops to database`);\n  } catch (error) {\n    console.error('Error saving shops:', error.message);\n  } finally {\n    conn.release();\n  }\n}\n\nasync function saveVenuesToDatabase(venues) {\n  const conn = await pool.getConnection();\n  try {\n    for (const venue of venues) {\n      const [result] = await conn.query(\n        'INSERT INTO venues (naam, adres, type, opening_hours, website) VALUES (?, ?, ?, ?, ?)',\n        [venue.naam, venue.adres, venue.type, venue.opening_hours, venue.website]\n      );\n      \n      for (const event of venue.events || []) {\n        await conn.query(\n          'INSERT INTO events (venue_id, naam, beschrijving, datum, prijs) VALUES (?, ?, ?, ?, ?)',\n          [result.insertId, event.naam, event.beschrijving, event.datum, event.prijs]\n        );\n      }\n    }\n    console.log(`Saved ${venues.length} venues to database`);\n  } catch (error) {\n    console.error('Error saving venues:', error.message);\n  } finally {\n    conn.release();\n  }\n}\n\nasync function clearOldData() {\n  const conn = await pool.getConnection();\n  try {\n    await conn.query('DELETE FROM events');\n    await conn.query('DELETE FROM products');\n    await conn.query('DELETE FROM venues');\n    await conn.query('DELETE FROM shops');\n    console.log('Old data cleared');\n  } catch (error) {\n    console.error('Error clearing old data:', error.message);\n  } finally {\n    conn.release();\n  }\n}\n\nasync function main() {\n  try {\n    console.log('Starting Enschede scraper at', new Date().toISOString());\n    \n    await initDatabase();\n    await clearOldData();\n    \n    const shops = await scrapeGoudengidsShops();\n    const horeca = await scrapeGoudengidsHoreca();\n    const cultuur = await scrapeGoudengidsCultuur();\n    const venues = [...horeca, ...cultuur];\n    \n    await saveShopsToDatabase(shops);\n    await saveVenuesToDatabase(venues);\n    \n    console.log(`Scraping completed successfully`);\n    console.log(`Total: ${shops.length} shops, ${venues.length} venues`);\n    process.exit(0);\n  } catch (error) {\n    console.error('Fatal error:', error);\n    process.exit(1);\n  }\n}\n\nmain();
+import mysql from 'mysql2/promise';
+import axios from 'axios';
+import * as cheerio from 'cheerio';
+
+const pool = mysql.createPool({
+  host: process.env.MYSQL_HOST,
+  user: process.env.MYSQL_USER,
+  password: process.env.MYSQL_PASSWORD,
+  database: process.env.MYSQL_DATABASE,
+  port: parseInt(process.env.MYSQL_PORT),
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0,
+});
+
+async function initDatabase() {
+  const conn = await pool.getConnection();
+  try {
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS shops (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        naam VARCHAR(255) NOT NULL,
+        adres VARCHAR(255),
+        opening_hours TEXT,
+        website VARCHAR(255),
+        categorie VARCHAR(100),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS products (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        shop_id INT NOT NULL,
+        naam VARCHAR(255) NOT NULL,
+        beschrijving TEXT,
+        prijs DECIMAL(10, 2),
+        image_url VARCHAR(500),
+        buy_url VARCHAR(500),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE
+      )
+    `);
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS venues (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        naam VARCHAR(255) NOT NULL,
+        adres VARCHAR(255),
+        type VARCHAR(100),
+        opening_hours TEXT,
+        website VARCHAR(255),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS events (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        venue_id INT,
+        naam VARCHAR(255) NOT NULL,
+        beschrijving TEXT,
+        datum DATE,
+        prijs DECIMAL(10, 2),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (venue_id) REFERENCES venues(id) ON DELETE CASCADE
+      )
+    `);
+
+    console.log('Database tables initialized');
+  } catch (error) {
+    console.error('Database initialization error:', error.message);
+  } finally {
+    conn.release();
+  }
+}
+
+async function fetchWithRetry(url, maxRetries = 3) {
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const response = await axios.get(url, {
+        timeout: 10000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      });
+      return response.data;
+    } catch (error) {
+      console.error(`Fetch error for ${url} (attempt ${i + 1}/${maxRetries}):`, error.message);
+      if (i === maxRetries - 1) return null;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+async function scrapeGoudengidsShops() {
+  console.log('Scraping Goudengids for Enschede shops...');
+  const shops = [];
+
+  try {
+    const searchUrl = 'https://www.goudengids.nl/zoeken?q=enschede&type=bedrijf';
+    const html = await fetchWithRetry(searchUrl);
+
+    if (!html) {
+      console.error('Failed to fetch Goudengids shops');
+      return shops;
+    }
+
+    const $ = cheerio.load(html);
+    const shopElements = $('.search-result, .business-listing, [data-business]');
+
+    console.log(`Found ${shopElements.length} potential shops`);
+
+    for (const element of shopElements) {
+      try {
+        const $shop = $(element);
+
+        const naam = $shop.find('.business-name, h2, .title').first().text().trim();
+        const adres = $shop.find('.address, .location, [data-address]').first().text().trim();
+        const website = $shop.find('a[href*="http"]').attr('href');
+        const openingHours = $shop.find('.opening-hours, .hours, [data-hours]').text().trim();
+
+        if (!naam || !adres || !openingHours) {
+          console.log(`Skipping ${naam || 'unknown'} - missing required fields`);
+          continue;
+        }
+
+        const isWebshop = /webshop|online|e-commerce|internet/i.test(naam + ' ' + adres);
+        if (isWebshop) {
+          console.log(`Skipping ${naam} - appears to be webshop`);
+          continue;
+        }
+
+        const shopUrl = $shop.find('a').attr('href');
+        const categorie = $shop.find('.category, .type, [data-category]').text().trim() || 'Overig';
+
+        console.log(`Found shop: ${naam} at ${adres}`);
+
+        const producten = await scrapeShopProducts(shopUrl, naam);
+
+        shops.push({
+          naam,
+          adres,
+          opening_hours: openingHours,
+          website: website || shopUrl,
+          categorie,
+          producten
+        });
+
+      } catch (error) {
+        console.error('Error processing shop element:', error.message);
+        continue;
+      }
+    }
+
+  } catch (error) {
+    console.error('Error scraping Goudengids shops:', error.message);
+  }
+
+  return shops;
+}
+
+async function scrapeShopProducts(shopUrl, shopName) {
+  const producten = [];
+
+  if (!shopUrl) {
+    console.log(`No URL for ${shopName}, skipping product scraping`);
+    return producten;
+  }
+
+  try {
+    console.log(`Scraping products for ${shopName}...`);
+    const html = await fetchWithRetry(shopUrl);
+
+    if (!html) {
+      console.error(`Failed to fetch shop page for ${shopName}`);
+      return producten;
+    }
+
+    const $ = cheerio.load(html);
+    const productElements = $('.product, [data-product], .item-listing').slice(0, 20);
+
+    for (const element of productElements) {
+      try {
+        const $product = $(element);
+
+        const naam = $product.find('.product-name, .title, h3').first().text().trim();
+        const beschrijving = $product.find('.description, .details, p').first().text().trim();
+        const prijsText = $product.find('.price, [data-price], .cost').first().text().trim();
+        const prijs = parseFloat(prijsText.replace(/[^\d.,]/g, '').replace(',', '.')) || null;
+        const image_url = $product.find('img').attr('src');
+        const buy_url = $product.find('a[href*="product"], a[href*="item"]').attr('href');
+
+        if (naam) {
+          producten.push({
+            naam,
+            beschrijving: beschrijving || null,
+            prijs,
+            image_url: image_url ? new URL(image_url, shopUrl).href : null,
+            buy_url: buy_url ? new URL(buy_url, shopUrl).href : null
+          });
+        }
+      } catch (error) {
+        console.error('Error processing product:', error.message);
+        continue;
+      }
+    }
+
+    console.log(`Found ${producten.length} products for ${shopName}`);
+
+  } catch (error) {
+    console.error(`Error scraping products for ${shopName}:`, error.message);
+  }
+
+  return producten;
+}
+
+async function scrapeGoudengidsHoreca() {
+  console.log('Scraping Goudengids for Enschede horeca...');
+  const venues = [];
+
+  try {
+    const categories = [
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=restaurant', type: 'restaurant' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=cafe', type: 'cafe' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=bar', type: 'bar' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=horeca', type: 'horeca' }
+    ];
+
+    for (const category of categories) {
+      console.log(`Scraping ${category.type}...`);
+      const html = await fetchWithRetry(category.url);
+
+      if (html) {
+        const categoryVenues = await parseVenueResults(html, category.type);
+        venues.push(...categoryVenues);
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+
+  } catch (error) {
+    console.error('Error scraping horeca:', error.message);
+  }
+
+  return venues;
+}
+
+async function scrapeGoudengidsCultuur() {
+  console.log('Scraping Goudengids for Enschede cultuur...');
+  const venues = [];
+
+  try {
+    const categories = [
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=museum', type: 'museum' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=theater', type: 'theater' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=galerie', type: 'galerie' },
+      { url: 'https://www.goudengids.nl/zoeken?q=enschede&type=cultuur', type: 'cultuur' }
+    ];
+
+    for (const category of categories) {
+      console.log(`Scraping ${category.type}...`);
+      const html = await fetchWithRetry(category.url);
+
+      if (html) {
+        const categoryVenues = await parseVenueResults(html, category.type);
+        venues.push(...categoryVenues);
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+
+  } catch (error) {
+    console.error('Error scraping cultuur:', error.message);
+  }
+
+  return venues;
+}
+
+async function parseVenueResults(html, type) {
+  const venues = [];
+  const $ = cheerio.load(html);
+  const venueElements = $('.search-result, .business-listing, [data-business]');
+
+  console.log(`Found ${venueElements.length} potential ${type} venues`);
+
+  for (const element of venueElements) {
+    try {
+      const $venue = $(element);
+
+      const naam = $venue.find('.business-name, h2, .title').first().text().trim();
+      const adres = $venue.find('.address, .location, [data-address]').first().text().trim();
+      const openingHours = $venue.find('.opening-hours, .hours, [data-hours]').text().trim();
+      const website = $venue.find('a[href*="http"]').attr('href');
+
+      if (naam && adres) {
+        console.log(`Found ${type}: ${naam} at ${adres}`);
+
+        const events = await scrapeVenueEvents(website || '', naam);
+
+        venues.push({
+          naam,
+          adres,
+          type,
+          opening_hours: openingHours || null,
+          website: website || null,
+          events
+        });
+      }
+    } catch (error) {
+      console.error('Error processing venue:', error.message);
+      continue;
+    }
+  }
+
+  return venues;
+}
+
+async function scrapeVenueEvents(venueUrl, venueName) {
+  const events = [];
+
+  if (!venueUrl || !venueUrl.startsWith('http')) {
+    return events;
+  }
+
+  try {
+    console.log(`Scraping events for ${venueName}...`);
+    const html = await fetchWithRetry(venueUrl);
+
+    if (!html) {
+      return events;
+    }
+
+    const $ = cheerio.load(html);
+    const eventElements = $('.event, [data-event], .agenda-item, .event-listing').slice(0, 10);
+
+    for (const element of eventElements) {
+      try {
+        const $event = $(element);
+
+        const naam = $event.find('.event-name, .title, h3, h4').first().text().trim();
+        const beschrijving = $event.find('.description, .details, p').first().text().trim();
+        const datumText = $event.find('.date, [data-date], .datum').first().text().trim();
+        const prijsText = $event.find('.price, [data-price], .cost').first().text().trim();
+        const prijs = parseFloat(prijsText.replace(/[^\d.,]/g, '').replace(',', '.')) || null;
+
+        if (naam) {
+          events.push({
+            naam,
+            beschrijving: beschrijving || null,
+            datum: datumText || null,
+            prijs
+          });
+        }
+      } catch (error) {
+        console.error('Error processing event:', error.message);
+        continue;
+      }
+    }
+
+    console.log(`Found ${events.length} events for ${venueName}`);
+
+  } catch (error) {
+    console.error(`Error scraping events for ${venueName}:`, error.message);
+  }
+
+  return events;
+}
+
+async function saveShopsToDatabase(shops) {
+  const conn = await pool.getConnection();
+  try {
+    for (const shop of shops) {
+      const [result] = await conn.query(
+        'INSERT INTO shops (naam, adres, opening_hours, website, categorie) VALUES (?, ?, ?, ?, ?)',
+        [shop.naam, shop.adres, shop.opening_hours, shop.website, shop.categorie]
+      );
+
+      const producten = (shop.producten || []).slice(0, 20);
+      for (const product of producten) {
+        await conn.query(
+          'INSERT INTO products (shop_id, naam, beschrijving, prijs, image_url, buy_url) VALUES (?, ?, ?, ?, ?, ?)',
+          [result.insertId, product.naam, product.beschrijving, product.prijs, product.image_url, product.buy_url]
+        );
+      }
+    }
+    console.log(`Saved ${shops.length} shops to database`);
+  } catch (error) {
+    console.error('Error saving shops:', error.message);
+  } finally {
+    conn.release();
+  }
+}
+
+async function saveVenuesToDatabase(venues) {
+  const conn = await pool.getConnection();
+  try {
+    for (const venue of venues) {
+      const [result] = await conn.query(
+        'INSERT INTO venues (naam, adres, type, opening_hours, website) VALUES (?, ?, ?, ?, ?)',
+        [venue.naam, venue.adres, venue.type, venue.opening_hours, venue.website]
+      );
+
+      for (const event of venue.events || []) {
+        await conn.query(
+          'INSERT INTO events (venue_id, naam, beschrijving, datum, prijs) VALUES (?, ?, ?, ?, ?)',
+          [result.insertId, event.naam, event.beschrijving, event.datum, event.prijs]
+        );
+      }
+    }
+    console.log(`Saved ${venues.length} venues to database`);
+  } catch (error) {
+    console.error('Error saving venues:', error.message);
+  } finally {
+    conn.release();
+  }
+}
+
+async function clearOldData() {
+  const conn = await pool.getConnection();
+  try {
+    await conn.query('DELETE FROM events');
+    await conn.query('DELETE FROM products');
+    await conn.query('DELETE FROM venues');
+    await conn.query('DELETE FROM shops');
+    console.log('Old data cleared');
+  } catch (error) {
+    console.error('Error clearing old data:', error.message);
+  } finally {
+    conn.release();
+  }
+}
+
+async function main() {
+  try {
+    console.log('Starting Enschede scraper at', new Date().toISOString());
+
+    await initDatabase();
+    await clearOldData();
+
+    const shops = await scrapeGoudengidsShops();
+    const horeca = await scrapeGoudengidsHoreca();
+    const cultuur = await scrapeGoudengidsCultuur();
+    const venues = [...horeca, ...cultuur];
+
+    await saveShopsToDatabase(shops);
+    await saveVenuesToDatabase(venues);
+
+    console.log(`Scraping completed successfully`);
+    console.log(`Total: ${shops.length} shops, ${venues.length} venues`);
+    process.exit(0);
+  } catch (error) {
+    console.error('Fatal error:', error);
+    process.exit(1);
+  }
+}
+
+main();
